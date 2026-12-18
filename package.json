@@ -1,0 +1,14 @@
+{
+  "name": "dor-game",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "python3 -m http.server 8080",
+    "test": "node --test test/*.test.js",
+    "e2e": "node test/e2e.mjs",
+    "live": "node test/live.mjs"
+  },
+  "devDependencies": {
+    "playwright-core": "^1.50.0"
+  }
+}
