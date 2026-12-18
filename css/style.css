@@ -105,6 +105,7 @@ input[name='code'] { width: 9em; text-transform: uppercase; letter-spacing: 0.08
 
 .play { display: grid; grid-template-columns: minmax(0, 1fr) minmax(320px, 420px); gap: 20px; padding: 20px; max-width: 1400px; margin: 0 auto; align-items: start; }
 .board-wrap { display: flex; justify-content: center; background: var(--card); border: 1px solid var(--line); border-radius: var(--radius); padding: 8px 0 4px; position: sticky; top: 64px; }
+.touchpad { position: absolute; touch-action: none; }
 #board { display: block; max-width: 100%; user-select: none; -webkit-user-select: none; border-radius: 8px; }
 .panel { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
 .card { background: var(--card); border: 1px solid var(--line); border-radius: var(--radius); padding: 14px 16px; }
@@ -195,7 +196,7 @@ details.card[open] summary { margin-bottom: 10px; }
   .meta { margin-left: auto; }
   .play { display: flex; flex-direction: column; align-items: stretch; gap: 10px; padding: 10px; }
   .panel { display: contents; }
-  .board-wrap { position: static; order: 2; padding: 6px 0 2px; }
+  .board-wrap { position: relative; top: 0; order: 2; padding: 6px 0 2px; }
   .panel > div { order: 4; }
   #sec-now, #sec-hand { order: 1; }
   #sec-action { order: 3; }

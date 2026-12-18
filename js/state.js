@@ -12,10 +12,14 @@ export const PHASES = ['lobby', 'dot-place', 'dot-reveal', 'card-place', 'card-r
 export const DEFAULT_LINES = { tech: { must: 35, can: 70 }, biz: { must: 35, can: 70 } };
 
 const ID_RE = /^[a-z0-9-]{1,24}$/;
+export const MAX_ROUNDS = 20;
+export const MAX_PLAYERS = 60;
 const CUSTOM_RE = /^c-[a-z0-9]{1,12}$/;
 
 export const clamp = (n, lo = 0, hi = 100) => Math.min(hi, Math.max(lo, n));
 const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+// Ids are used as keys in plain objects, so a name like "constructor" must never get in.
+const okId = (v) => typeof v === 'string' && ID_RE.test(v) && !(v in Object.prototype);
 const pos = (v) => (typeof v === 'number' && Number.isFinite(v) ? Math.round(clamp(v) * 10) / 10 : null);
 const int = (v, lo, hi, dflt) => (Number.isInteger(v) && v >= lo && v <= hi ? v : dflt);
 const text = (v, max) =>
@@ -27,7 +31,7 @@ const text = (v, max) =>
         .slice(0, max)
     : '';
 const idList = (v, max) =>
-  Array.isArray(v) ? [...new Set(v.filter((x) => typeof x === 'string' && ID_RE.test(x)))].slice(0, max) : [];
+  Array.isArray(v) ? [...new Set(v.filter(okId))].slice(0, max) : [];
 
 export const cleanName = (v) => text(v, 4).toUpperCase();
 
@@ -59,45 +63,45 @@ export function newPlayer(id, name, extra = {}) {
 // The game runs over a public message server, so nothing that arrives is trusted.
 
 export function sanitizeCard(raw) {
-  if (!isObj(raw) || !CUSTOM_RE.test(raw.id ?? '') || !AXES.includes(raw.axis)) return null;
+  if (!isObj(raw) || typeof raw.id !== 'string' || !CUSTOM_RE.test(raw.id) || !AXES.includes(raw.axis)) return null;
   const name = text(raw.name, 24);
   return name ? { id: raw.id, axis: raw.axis, name, hint: text(raw.hint, 90), custom: true } : null;
 }
 
 export function sanitizeHost(raw) {
-  if (!isObj(raw) || typeof raw.hostId !== 'string' || !ID_RE.test(raw.hostId)) return null;
+  if (!isObj(raw) || !okId(raw.hostId)) return null;
   const lines = {};
   for (const a of AXES) {
     const must = pos(raw.lines?.[a]?.must) ?? DEFAULT_LINES[a].must;
     lines[a] = { must, can: Math.max(must, pos(raw.lines?.[a]?.can) ?? DEFAULT_LINES[a].can) };
   }
-  const deals = (Array.isArray(raw.deals) ? raw.deals.slice(0, 20) : []).map((d) => {
+  const deals = (Array.isArray(raw.deals) ? raw.deals.slice(0, MAX_ROUNDS) : []).map((d) => {
     const out = {};
-    if (isObj(d)) for (const [pid, hand] of Object.entries(d).slice(0, 60)) if (ID_RE.test(pid)) out[pid] = idList(hand, 6);
+    if (isObj(d)) for (const [pid, hand] of Object.entries(d).slice(0, MAX_PLAYERS)) if (okId(pid)) out[pid] = idList(hand, 6);
     return out;
   });
   const moved = {};
   if (isObj(raw.moved))
-    for (const [cid, p] of Object.entries(raw.moved).slice(0, 100)) if (ID_RE.test(cid) && pos(p) !== null) moved[cid] = pos(p);
+    for (const [cid, p] of Object.entries(raw.moved).slice(0, 100)) if (okId(cid) && pos(p) !== null) moved[cid] = pos(p);
   return {
     v: 1,
     rev: int(raw.rev, 1, Number.MAX_SAFE_INTEGER, 1),
     hostId: raw.hostId,
     epoch: int(raw.epoch, 1, 1e6, 1),
     phase: PHASES.includes(raw.phase) ? raw.phase : 'lobby',
-    round: Math.min(int(raw.round, 0, 20, 0), deals.length),
+    round: Number.isInteger(raw.round) ? Math.max(0, Math.min(raw.round, deals.length)) : 0,
     perPlayer: int(raw.perPlayer, 1, 4, 3),
     deck: idList(raw.deck, 100),
     custom: (Array.isArray(raw.custom) ? raw.custom.slice(0, 20) : []).map(sanitizeCard).filter(Boolean),
     deals,
-    removed: idList(raw.removed, 60),
+    removed: idList(raw.removed, MAX_PLAYERS),
     lines,
     moved,
   };
 }
 
 export function sanitizePlayer(raw, expectId) {
-  if (!isObj(raw) || raw.id !== expectId || !ID_RE.test(expectId)) return null;
+  if (!isObj(raw) || raw.id !== expectId || !okId(expectId)) return null;
   const name = cleanName(raw.name);
   if (!name) return null;
   const x = pos(raw.dot?.x);
@@ -105,7 +109,7 @@ export function sanitizePlayer(raw, expectId) {
   const dot = x !== null && y !== null ? { x, y } : null;
   const cards = {};
   if (isObj(raw.cards))
-    for (const [cid, p] of Object.entries(raw.cards).slice(0, 100)) if (ID_RE.test(cid) && pos(p) !== null) cards[cid] = pos(p);
+    for (const [cid, p] of Object.entries(raw.cards).slice(0, 100)) if (okId(cid) && pos(p) !== null) cards[cid] = pos(p);
   return {
     v: 1,
     rev: int(raw.rev, 1, Number.MAX_SAFE_INTEGER, 1),
@@ -115,10 +119,24 @@ export function sanitizePlayer(raw, expectId) {
     dot,
     dotDone: raw.dotDone === true && dot !== null,
     cards,
-    cardsDone: int(raw.cardsDone, 0, 20, 0),
+    cardsDone: int(raw.cardsDone, 0, MAX_ROUNDS, 0),
     joined: typeof raw.joined === 'number' && Number.isFinite(raw.joined) ? raw.joined : 0,
     ...(raw.bot === true ? { bot: true } : {}),
   };
+}
+
+/**
+ * Two tabs can share one identity (same browser, same room). When a copy of my
+ * own state arrives from the other tab, decide who is right:
+ * 'adopt' theirs, 'resend' mine, or 'keep' (they are the same).
+ * Higher rev wins. On a tie the two are compared as text, so both tabs pick the same one.
+ */
+export function reconcile(mine, theirs) {
+  if (theirs.rev > mine.rev) return 'adopt';
+  if (theirs.rev < mine.rev) return 'resend';
+  const a = JSON.stringify(mine);
+  const b = JSON.stringify(theirs);
+  return a === b ? 'keep' : b > a ? 'adopt' : 'resend';
 }
 
 // ---------- reading the state ----------
@@ -243,7 +261,9 @@ export function summary(host, players, cards) {
   const ideal = mean(dots(host, players));
   out.ideal = ideal ? { ...ideal, tech: zoneOf(ideal.x, host.lines.tech), biz: zoneOf(ideal.y, host.lines.biz) } : null;
   const seen = new Set(placed.map((c) => c.id));
-  out.unplaced = cards.filter((c) => !seen.has(c.id));
+  // Only cards that were in the deck count as "not talked about".
+  const inDeck = new Set(host.deck);
+  out.unplaced = cards.filter((c) => inDeck.has(c.id) && !seen.has(c.id));
   out.lines = host.lines;
   return out;
 }
@@ -275,6 +295,7 @@ function dealtSoFar(host) {
 
 /** Start a new round: everyone gets new cards. */
 export function dealNewRound(host, players, cards, seed) {
+  if (host.round >= MAX_ROUNDS) return host;
   const hands = deal({ playerIds: players.map((p) => p.id), cards, perPlayer: host.perPlayer, seed, ...dealtSoFar(host) });
   return { ...host, deals: [...host.deals.slice(0, host.round), hands], round: host.round + 1, phase: 'card-place' };
 }

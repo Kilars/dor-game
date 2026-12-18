@@ -31,7 +31,11 @@ const shot = async (page, name) => {
 };
 const step = (msg) => console.log(`ok  ${msg}`);
 
-const next = (page) => page.locator('#btn-next').click();
+// The game ignores a facilitator click right after a phase change (double-click guard), so wait it out.
+const next = async (page) => {
+  await page.waitForTimeout(500);
+  await page.locator('#btn-next').click();
+};
 
 try {
   // --- facilitator starts a practice room ---
@@ -90,12 +94,29 @@ try {
   await p1.waitForSelector('.handcard');
   const hands = {};
   for (const [name, page] of [['host', host], ['p1', p1], ['p2', p2]]) {
+    await page.waitForSelector('.handcard');
     hands[name] = await page.locator('.handcard').evaluateAll((els) => els.map((e) => e.dataset.card));
     assert.equal(hands[name].length, 3);
     assert.ok(hands[name].some((id) => id.startsWith('b-')) && hands[name].some((id) => id.startsWith('t-')), 'one of each type');
   }
   assert.equal(new Set(Object.values(hands).flat()).size, 9, 'no card is dealt twice');
   await shot(p2, 'card-place-phone-before');
+  // Keyboard: arrows nudge the picked card and stay on it. An arrow on the wrong axis does nothing.
+  {
+    const first = hands.p1[0];
+    const [ok, wrong] = first.startsWith('t-') ? ['ArrowRight', 'ArrowUp'] : ['ArrowUp', 'ArrowRight'];
+    await p1.locator(`.handcard[data-card="${first}"]`).click();
+    await p1.locator('#board').focus();
+    await p1.keyboard.press(wrong);
+    assert.equal(await p1.locator('.handcard .state.ok').count(), 0, 'an arrow on the wrong axis places nothing');
+    for (let i = 0; i < 3; i++) await p1.keyboard.press(ok);
+    await p1.waitForFunction(() => document.querySelectorAll('.handcard .state.ok').length === 1);
+    assert.equal(await p1.locator(`.handcard[data-card="${first}"] .state`).innerText(), 'Placed at 53', 'three presses move one card three steps');
+    assert.equal(await p1.locator('.handcard.selected').getAttribute('data-card'), first, 'the same card stays picked');
+    await p1.locator(`.handcard[data-card="${hands.p1[1]}"]`).focus();
+    await p1.keyboard.press('Enter');
+    await p1.waitForFunction((id) => document.activeElement?.dataset?.card === id, hands.p1[1]);
+  }
   for (const page of [host, p1, p2]) {
     assert.equal(await page.locator('#btn-done').isDisabled(), true);
     for (let i = 0; i < 3; i++) await tap(page, 20 + i * 30, 25 + i * 25);
@@ -106,10 +127,15 @@ try {
   await shot(p2, 'card-place-phone');
   for (const page of [host, p1, p2]) await page.click('#btn-done');
   await host.waitForFunction(() => document.querySelector('#btn-next').textContent.includes('7 of 7'));
-  await next(host);
+  await host.waitForTimeout(500);
+  await host.locator('#sec-host .row button:nth-child(2)').dblclick(); // Reveal, twice
   await p1.waitForFunction(() => document.querySelectorAll('#board text[data-card]').length === 21);
+  await host.waitForTimeout(300);
+  assert.equal(await p1.locator('.handcard').count(), 0, 'the double-click did not deal a second round');
+  assert.match(await host.locator('#btn-more').innerText(), /Deal more cards/);
   await shot(host, 'card-reveal');
   await shot(p2, 'card-reveal-phone');
+  // A fast double-click on Reveal must not also press the button that takes its place (Deal more cards).
   step('cards are dealt one of each type, hidden while placing, 21 on the board after reveal');
 
   // --- second round ---
@@ -144,15 +170,29 @@ try {
   const boardBox = await host.locator('#board').boundingBox();
   await host.mouse.move(grip.x + grip.width / 2, grip.y + grip.height / 2);
   await host.mouse.down();
-  await host.mouse.move(boardBox.x + boardBox.width * 0.45, grip.y + 5, { steps: 8 });
+  // Keep moving for a second without letting go: watchers must see it while it moves.
+  for (let i = 1; i <= 25; i++) {
+    await host.mouse.move(boardBox.x + boardBox.width * (0.9 - 0.018 * i), grip.y + 5);
+    await host.waitForTimeout(40);
+  }
+  await p1.waitForFunction((n) => document.querySelectorAll('#sec-cards li[data-zone="not"]').length > n, zonesBefore, { timeout: 3000 });
   await host.mouse.up();
-  await p1.waitForFunction((n) => document.querySelectorAll('#sec-cards li[data-zone="not"]').length > n, zonesBefore);
+  // A click on a card label, without dragging, must not move the card.
+  const before = await host.locator('#sec-cards li[data-card]').evaluateAll((els) => els.map((e) => `${e.dataset.card}:${e.dataset.zone}`).join());
+  // The right end of a business label is next to its tick mark: inside the grab distance.
+  const label = await host.evaluate(() => {
+    const r = document.querySelector('#board text[data-card^="b-"] tspan').getBoundingClientRect();
+    return { x: r.right - 12, y: r.top + r.height / 2 };
+  });
+  await host.mouse.click(label.x, label.y);
+  await host.waitForTimeout(200);
+  assert.equal(await host.locator('#sec-cards li[data-card]').evaluateAll((els) => els.map((e) => `${e.dataset.card}:${e.dataset.zone}`).join()), before, 'a plain click leaves the cards where they are');
   // Sliders work too.
   await host.locator('[data-line="biz-must"]').fill('50');
   await p1.waitForFunction(() => document.querySelectorAll('#sec-cards li[data-zone="must"]').length > 0);
   await shot(host, 'range-set');
   await shot(p2, 'range-phone');
-  step('the facilitator moves the lines by grip and slider, players see zones change');
+  step('the facilitator moves the lines by grip and slider, players see them move live, a plain click moves nothing');
 
   // --- result ---
   await next(host);
@@ -190,10 +230,59 @@ try {
   assert.equal(await p1.locator('#board [data-dot]').count(), 0, 'old dots are gone in the new game');
   step('remove a player, and start over with a clean board');
 
+  // --- a real touch screen: drag in the plot moves the dot, a swipe below the plot scrolls the page ---
+  {
+    const phone = await browser.newContext({ viewport: { width: 390, height: 700 }, hasTouch: true, isMobile: true });
+    const page = await phone.newPage();
+    page.on('pageerror', (e) => errors.push(`pageerror: ${e.message}`));
+    await page.goto(base);
+    await page.fill('#name-start', 'tt');
+    await page.click('button[value="practice"]');
+    await page.waitForSelector('#btn-next');
+    await page.waitForTimeout(500);
+    await page.click('#btn-next');
+    await page.waitForSelector('#btn-done');
+    await page.locator('#board').scrollIntoViewIfNeeded();
+    const cdp = await phone.newCDPSession(page);
+    const swipe = async (from, to) => {
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [from] });
+      for (let i = 1; i <= 8; i++) {
+        await cdp.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: from.x + ((to.x - from.x) * i) / 8, y: from.y + ((to.y - from.y) * i) / 8 }] });
+        await page.waitForTimeout(16);
+      }
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+      await page.waitForTimeout(250);
+    };
+    const geo = async () => {
+      const box = await page.locator('#board').boundingBox();
+      const L = await page.evaluate(async (w) => (await import('./js/layout.js')).boardLayout(w), box.width);
+      return { box, L, at: (tech, biz) => ({ x: box.x + L.plot.x + (tech / 100) * L.plot.size, y: box.y + L.plot.y + (1 - biz / 100) * L.plot.size }) };
+    };
+    let g = await geo();
+    const scroll0 = await page.evaluate(() => scrollY);
+    await swipe(g.at(30, 70), g.at(70, 30)); // a drag down across the plot
+    assert.equal(await page.evaluate(() => scrollY), scroll0, 'dragging in the plot does not scroll the page');
+    assert.match(await page.locator('#board').getAttribute('aria-label'), /dot-place/);
+    const dot = await page.locator('#board [data-dot]').boundingBox();
+    const want = g.at(70, 30);
+    assert.ok(Math.abs(dot.x + dot.width / 2 - want.x) < 6 && Math.abs(dot.y + dot.height / 2 - want.y) < 6, 'the dot followed the finger to the end of the drag');
+    // Swipe up on the label lane under the plot: the page scrolls, the dot stays.
+    g = await geo();
+    const lane = { x: g.box.x + g.L.plot.x + g.L.plot.size / 2, y: g.box.y + g.L.plot.y + g.L.plot.size + 120 };
+    await swipe(lane, { x: lane.x, y: lane.y - 150 });
+    assert.ok((await page.evaluate(() => scrollY)) > scroll0 + 40, 'a swipe outside the plot scrolls the page');
+    const dot2 = await page.locator('#board [data-dot]').boundingBox();
+    const g2 = await geo();
+    const want2 = g2.at(70, 30);
+    assert.ok(Math.abs(dot2.x + dot2.width / 2 - want2.x) < 6 && Math.abs(dot2.y + dot2.height / 2 - want2.y) < 6, 'and the dot did not move');
+    await phone.close();
+    step('touch: a drag in the plot places the dot without scrolling, a swipe outside it scrolls');
+  }
+
   assert.deepEqual(errors, [], 'no errors in any browser console');
   console.log('\nAll end-to-end checks passed.');
 } catch (err) {
-  console.error('\nFAILED:', err.message, '\n', errors.join('\n'));
+  console.error('\nFAILED:', err.stack, '\n', errors.join('\n'));
   process.exitCode = 1;
 } finally {
   await browser.close();

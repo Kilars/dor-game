@@ -27,7 +27,7 @@ export function shuffle(list, rnd) {
  * Give each player `perPlayer` cards.
  * - Types alternate, so everyone gets at least one business and one technical card when perPlayer >= 2.
  * - Cards nobody has had yet go first. When the deck runs out, the least-dealt cards are dealt again.
- * - A player does not get a card they already had, if another one is free.
+ * - A player never gets a card they already had. When they have had them all, their hand is short or empty.
  *
  * cards: [{ id, axis }], dealt: { cardId: timesDealt }, had: { playerId: [cardId] }
  * Returns { playerId: [cardId] }.
@@ -41,13 +41,8 @@ export function deal({ playerIds, cards, perPlayer, dealt = {}, had = {}, seed =
     const seen = new Set(had[pid] ?? []);
     const pick = (axis) =>
       cards
-        .filter((c) => (!axis || c.axis === axis) && !hand.includes(c.id))
-        .sort(
-          (a, b) =>
-            seen.has(a.id) - seen.has(b.id) ||
-            (count[a.id] ?? 0) - (count[b.id] ?? 0) ||
-            rank.get(a.id) - rank.get(b.id),
-        )[0];
+        .filter((c) => (!axis || c.axis === axis) && !hand.includes(c.id) && !seen.has(c.id))
+        .sort((a, b) => (count[a.id] ?? 0) - (count[b.id] ?? 0) || rank.get(a.id) - rank.get(b.id))[0];
     for (let k = 0; k < perPlayer; k++) {
       const card = pick(AXES[(k + pi) % 2]) ?? pick(null);
       if (!card) break;

@@ -90,40 +90,65 @@ function schedule() {
   flushQueued = true;
   setTimeout(() => {
     flushQueued = false;
-    effects();
-    render();
+    try {
+      effects();
+    } finally {
+      render(); // one bad message must not freeze the screen
+    }
   }, 0);
 }
+
+// Every message carries the id of the tab that sent it, so a tab can tell its
+// own echo from a message sent by another tab with the same identity.
+const TAB = randomId(8);
+const sendMe = () => app.net?.publish(`p/${app.me.id}`, { ...app.me, tab: TAB });
+const sendHost = () => app.net?.publish('host', { ...app.host, tab: TAB });
 
 /** Change my own state. `send: false` while dragging, so the network only gets the end position. */
 function setMe(patch, { send = true } = {}) {
   app.me = { ...app.me, ...patch, rev: app.me.rev + 1 };
   save(keyMe(), app.me);
-  if (send) app.net?.publish(`p/${app.me.id}`, app.me);
+  if (send) sendMe();
   schedule();
 }
 
 let hostSendTimer = null;
+let lastPhaseAt = 0;
 function setHost(next, { send = true } = {}) {
   if (!isHost() || next === app.host) return;
+  if (next.phase !== app.host.phase || next.round !== app.host.round) lastPhaseAt = Date.now();
   app.host = { ...next, rev: app.host.rev + 1 };
   save(keyHost(), app.host);
-  clearTimeout(hostSendTimer);
-  hostSendTimer = null;
-  if (send) app.net?.publish('host', app.host);
-  // While a line is dragged, send at most ten times a second so others see it move.
-  else hostSendTimer = setTimeout(() => app.net?.publish('host', app.host), 100);
+  if (send) {
+    clearTimeout(hostSendTimer);
+    hostSendTimer = null;
+    sendHost();
+  } else {
+    // While a line is dragged, send at most ten times a second so others see it move.
+    hostSendTimer ??= setTimeout(() => {
+      hostSendTimer = null;
+      sendHost();
+    }, 100);
+  }
   schedule();
 }
 
 function onMessage(key, obj) {
+  if (obj?.tab === TAB) return; // my own echo
   if (key === 'host') {
     const host = S.sanitizeHost(obj);
     if (!host) return;
-    if (isHost()) {
-      // My own state is the truth. Take a newer copy only from another tab of mine.
-      if (host.hostId === app.me.id && host.rev > app.host.rev) app.host = host;
-    } else app.host = host;
+    if (!isHost()) {
+      // Other players pass the facilitator's state on to newcomers, so an older copy can arrive late.
+      if (!app.host || host.hostId !== app.host.hostId || host.rev >= app.host.rev) app.host = host;
+    } else if (host.hostId === app.me.id) {
+      // Another tab of mine. The newer state wins, and the loser is told.
+      const verdict = S.reconcile(S.sanitizeHost(app.host), host);
+      if (verdict === 'adopt') {
+        app.host = host;
+        save(keyHost(), host);
+      } else if (verdict === 'resend') sendHost();
+    }
   } else if (key.startsWith('p/')) {
     const id = key.slice(2);
     if (obj === null) app.players.delete(id);
@@ -131,27 +156,58 @@ function onMessage(key, obj) {
       const p = S.sanitizePlayer(obj, id);
       if (!p) return;
       if (id === app.me.id) {
-        if (p.rev > app.me.rev) {
+        const verdict = S.reconcile(S.sanitizePlayer(app.me, id), p);
+        if (verdict === 'adopt') {
           app.me = p;
-          save(keyMe(), app.me);
-        }
-      } else app.players.set(id, p);
+          save(keyMe(), p);
+        } else if (verdict === 'resend') sendMe();
+      } else {
+        // A copy can also come from the facilitator (see `answerHello`), so never go back to an older one.
+        const known = app.players.get(id);
+        if (known ? p.rev >= known.rev : app.players.size < S.MAX_PLAYERS) app.players.set(id, p);
+      }
     }
+  } else if (key === 'hello') {
+    // Someone just came online. Spread the answers a little so they do not all land at once.
+    setTimeout(answerHello, Math.random() * 300);
+    return;
   } else return;
   schedule();
+}
+
+/**
+ * Give a newcomer what I have: my own state, and the facilitator's state as I last saw it.
+ * The facilitator also sends everyone else's last known state, so people whose tab is
+ * closed still count the same on every screen.
+ */
+function answerHello() {
+  if (!app.net || app.status !== 'online') return;
+  announce();
+  if (!isHost()) {
+    if (app.host) app.net.publish('host', app.host);
+    return;
+  }
+  for (const p of app.players.values()) app.net.publish(`p/${p.id}`, p);
 }
 
 /** Tell the room who I am. Sent again after every reconnect, so nothing is lost. */
 function announce() {
   if (!app.net || app.status !== 'online') return;
-  app.net.publish(`p/${app.me.id}`, app.me);
-  if (isHost()) app.net.publish('host', app.host);
+  sendMe();
+  if (isHost()) sendHost();
+}
+
+/** I just came online: send my state and ask the others for theirs. */
+function greet() {
+  if (!app.net || app.status !== 'online') return;
+  announce();
+  app.net.publish('hello', { tab: TAB }, { retain: false });
 }
 
 function onStatus(status) {
   const was = app.status;
   app.status = status;
-  if (status === 'online' && was !== 'online') announce();
+  if (status === 'online' && was !== 'online') greet();
   schedule();
 }
 
@@ -203,8 +259,10 @@ function addBot() {
 
 // ---------- what the facilitator can do ----------
 
-const go = (phase) => setHost(S.withPhase(app.host, phase));
-const dealRound = () => setHost(S.dealNewRound(app.host, rosterNow(), cardsDeck(), seed()));
+// A double-click must not land on the button that takes the place of the one just pressed.
+const settled = () => Date.now() - lastPhaseAt > 450;
+const go = (phase) => settled() && setHost(S.withPhase(app.host, phase));
+const dealRound = () => settled() && setHost(S.dealNewRound(app.host, rosterNow(), cardsDeck(), seed()));
 const startCards = () => (app.host.round === 0 ? dealRound() : go('card-place'));
 
 function removePlayer(p) {
@@ -259,6 +317,18 @@ function boardModel() {
 const boardHandlers = {
   onDot(x, y, final) {
     if (app.host.phase === 'dot-place' && !app.me.dotDone) setMe({ dot: { x, y } }, { send: final });
+  },
+  /** Arrow keys: move my dot, or the picked card along its own axis. The picked card stays picked. */
+  onNudge(dx, dy) {
+    const { host, me } = app;
+    if (host.phase === 'dot-place' && !me.dotDone) {
+      const d = me.dot ?? { x: 50, y: 50 };
+      setMe({ dot: { x: S.clamp(d.x + dx), y: S.clamp(d.y + dy) } });
+    } else if (host.phase === 'card-place' && me.cardsDone !== host.round) {
+      const card = S.myHand(host, me, cardsAll()).find((c) => c.id === app.selected);
+      const delta = card?.axis === 'tech' ? dx : dy;
+      if (card && delta) setMe({ cards: { ...me.cards, [card.id]: S.clamp((card.pos ?? 50) + delta) } });
+    }
   },
   onCard(pos, final) {
     const hand = S.myHand(app.host, app.me, cardsAll());
@@ -447,6 +517,7 @@ function renderPanel() {
             'data-card': c.id,
             onclick: () => {
               app.selected = c.id;
+              app.refocus = c.id; // the list is rebuilt: keep keyboard focus on this card
               schedule();
             },
           },
@@ -455,6 +526,11 @@ function renderPanel() {
             h('span', { class: 'hint' }, c.hint),
             c.example && h('span', { class: 'example' }, `Like: ${c.example}`),
             h('span', { class: `state${c.pos === null ? '' : ' ok'}` }, c.pos === null ? 'Not placed yet' : `Placed at ${Math.round(c.pos)}`))))));
+
+  if (app.refocus) {
+    [...document.querySelectorAll('.handcard')].find((el) => el.dataset.card === app.refocus)?.focus();
+    app.refocus = null;
+  }
 
   // --- my own button. On a phone it sits right under the board. ---
   const myTurn = !removed && (phase === 'dot-place' || (phase === 'card-place' && hand.length > 0));
@@ -566,7 +642,7 @@ function renderPanel() {
           h('div', { class: 'row' }, btn('Copy link', () => copyText(shareUrl(), 'Link copied'), 'primary'))));
 
   // --- deck (facilitator, lobby) ---
-  section('deck', amHost && phase === 'lobby' && { deck: host.deck, custom: host.custom, per: host.perPlayer, open: app.deckOpen }, () => {
+  section('deck', amHost && phase === 'lobby' && { deck: host.deck, custom: host.custom, per: host.perPlayer }, () => {
     const on = new Set(host.deck);
     const all = cardsAll();
     const list = (axis) =>
@@ -649,7 +725,7 @@ async function connect() {
     }
   }, 7000);
   app.net = await openTransport(app.code, { onMessage, onStatus });
-  announce(); // the connection can be up before `app.net` is set
+  greet(); // the connection can be up before `app.net` is set
 }
 
 function enter(code, name, asHost) {

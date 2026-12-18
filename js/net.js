@@ -1,12 +1,14 @@
 // Getting state from one browser to the others.
 //
 // GitHub Pages has no server, so the game talks through a free public message
-// server (MQTT over a secure WebSocket). Each piece of state is a "retained"
-// message: the server keeps the last one, so a late joiner or a reload gets
-// the whole game at once.
+// server (MQTT over a secure WebSocket). Each piece of state is sent as a
+// "retained" message: the server is asked to keep the last one for late joiners.
+// Public servers do not always do that, so the game does not count on it:
+// a browser that comes online says hello, and the others answer with their state.
 //
 // Topics, per room:   host        the facilitator's state
 //                     p/<id>      one player's state
+//                     hello       "I just got here, tell me what you have" (never kept)
 //
 // A room code starts with one character that says where the room lives:
 //   0, 1 = index in BROKERS      L = this browser only (practice and tests)
@@ -26,7 +28,8 @@ export const randomId = (n = 10) => randomChars(n, 'abcdefghijklmnopqrstuvwxyz01
 export const makeCode = (prefix) => prefix + randomChars(5);
 export const isLocal = (code) => code.startsWith('L');
 export const parseCode = (raw) => {
-  const code = String(raw ?? '').replace(/[^0-9a-zA-Z]/g, '').toUpperCase();
+  // The first character is a digit. People read it off a screen and type the letter O or I.
+  const code = String(raw ?? '').replace(/[^0-9a-zA-Z]/g, '').toUpperCase().replace(/^O/, '0').replace(/^I/, '1');
   return CODE_RE.test(code) ? code : null;
 };
 
@@ -41,7 +44,7 @@ function decode(payload) {
 }
 
 /**
- * Join a room. Returns { publish(key, obj), close() }.
+ * Join a room. Returns { publish(key, obj, { retain }), close() }.
  * onMessage(key, obj) is called for every message, obj = null when cleared.
  * onStatus('online' | 'offline') follows the connection.
  */
@@ -69,7 +72,7 @@ async function openMqtt(code, { onMessage, onStatus }) {
     if (obj !== undefined) onMessage(topic.slice(base.length), obj);
   });
   return {
-    publish: (key, obj) => client.publish(base + key, obj === null ? '' : JSON.stringify(obj), { qos: 1, retain: true }),
+    publish: (key, obj, { retain = true } = {}) => client.publish(base + key, obj === null ? '' : JSON.stringify(obj), { qos: 1, retain }),
     close: () => client.end(true),
   };
 }
@@ -93,10 +96,10 @@ function openLocal(code, { onMessage, onStatus }) {
     }
   });
   return {
-    publish: (key, obj) => {
+    publish: (key, obj, { retain = true } = {}) => {
       const json = obj === null ? '' : JSON.stringify(obj);
       if (obj === null) localStorage.removeItem(base + key);
-      else localStorage.setItem(base + key, json);
+      else if (retain) localStorage.setItem(base + key, json);
       channel.postMessage({ key, json });
     },
     close: () => channel.close(),

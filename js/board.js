@@ -35,6 +35,16 @@ export function createBoard(svg, handlers) {
   let hits = { handles: [], cards: [] };
   let drag = null;
 
+  // A plain HTML layer over the part of the board that takes touches. Browsers
+  // honour `touch-action` on HTML elements, not on shapes inside an SVG, so this
+  // is what stops the page from scrolling while a finger drags a dot or a card.
+  // Everywhere else on the board a swipe scrolls as usual.
+  const wrap = svg.parentElement;
+  const pad = document.createElement('div');
+  pad.className = 'touchpad';
+  pad.hidden = true;
+  wrap.append(pad);
+
   const width = () => {
     const room = svg.parentElement.clientWidth;
     if (room < 560) return Math.max(300, room);
@@ -52,10 +62,22 @@ export function createBoard(svg, handlers) {
     svg.setAttribute('viewBox', `0 0 ${L.w} ${L.h}`);
     svg.setAttribute('font-family', theme.font);
     svg.setAttribute('aria-label', model.label ?? 'Game board');
-    svg.style.touchAction = model.mode ? 'none' : 'auto';
-    svg.style.cursor = model.mode === 'dot' || model.mode === 'card' ? 'crosshair' : 'default';
     hits = { handles: [], cards: [] };
     svg.replaceChildren(...draw(model, L, theme, hits));
+    // In the range step the facilitator can grab things all over the board.
+    const area = model.mode === 'range' ? { x: 0, y: 0, w: L.w, h: L.h } : activeArea();
+    pad.hidden = !area;
+    if (area) {
+      const sr = svg.getBoundingClientRect();
+      const wr = wrap.getBoundingClientRect();
+      Object.assign(pad.style, {
+        left: `${sr.left - wr.left - wrap.clientLeft + area.x}px`,
+        top: `${sr.top - wr.top - wrap.clientTop + area.y}px`,
+        width: `${area.w}px`,
+        height: `${area.h}px`,
+        cursor: model.mode === 'range' ? 'default' : 'crosshair',
+      });
+    }
   }
 
   // ---- pointer ----
@@ -65,68 +87,94 @@ export function createBoard(svg, handlers) {
   };
   const near = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
 
+  /**
+   * Where a touch places something in this mode. Outside it, a swipe scrolls the page as usual.
+   * The dot goes in the plot. A card goes in the plot or in the lane of its own axis.
+   */
+  function activeArea() {
+    const { x: x0, y: y0, size } = L.plot;
+    const pad = 24;
+    if (model.mode === 'dot') return { x: x0 - pad, y: y0 - pad, w: size + 2 * pad, h: size + 2 * pad };
+    if (model.mode === 'card' && model.cardAxis === 'tech') return { x: x0 - pad, y: y0 - pad, w: size + 2 * pad, h: L.h - y0 + pad };
+    if (model.mode === 'card' && model.cardAxis === 'biz') return { x: 0, y: y0 - pad, w: x0 + size + pad, h: size + 2 * pad };
+    return null;
+  }
+
   function pickTarget(p) {
     const { x: x0, y: y0, size } = L.plot;
-    const inPlot = (pad) => p.x >= x0 - pad && p.x <= x0 + size + pad && p.y >= y0 - pad && p.y <= y0 + size + pad;
-    if (model.mode === 'dot') return inPlot(24) ? { kind: 'dot' } : null;
-    if (model.mode === 'card') return model.cardAxis ? { kind: 'card', axis: model.cardAxis } : null;
+    const area = activeArea();
+    const inArea = area && p.x >= area.x && p.x <= area.x + area.w && p.y >= area.y && p.y <= area.y + area.h;
+    if (model.mode === 'dot') return inArea ? { kind: 'dot' } : null;
+    if (model.mode === 'card') return inArea ? { kind: 'card', axis: model.cardAxis } : null;
     if (model.mode !== 'range') return null;
+    // `at` is where the thing sits now, in pixels along its axis.
+    const lineAt = (axis, which) => (axis === 'tech' ? xPx(L, model.lines.tech[which]) : yPx(L, model.lines.biz[which]));
     const handle = hits.handles.map((h) => ({ h, d: near(p, h) })).sort((a, b) => a.d - b.d)[0];
-    if (handle && handle.d <= 24) return { kind: 'line', axis: handle.h.axis, which: handle.h.which };
-    if (!inPlot(0)) {
+    if (handle && handle.d <= 24) return { kind: 'line', axis: handle.h.axis, which: handle.h.which, at: lineAt(handle.h.axis, handle.h.which) };
+    const inPlot = p.x >= x0 && p.x <= x0 + size && p.y >= y0 && p.y <= y0 + size;
+    if (!inPlot) {
       const card = hits.cards.map((c) => ({ c, d: Math.min(...c.points.map((q) => near(p, q))) })).sort((a, b) => a.d - b.d)[0];
-      return card && card.d <= 24 ? { kind: 'move', id: card.c.id, axis: card.c.axis } : null;
+      return card && card.d <= 24 ? { kind: 'move', id: card.c.id, axis: card.c.axis, at: card.c.at } : null;
     }
     const lines = [];
     for (const which of ['must', 'can']) {
-      lines.push({ axis: 'tech', which, d: Math.abs(p.x - xPx(L, model.lines.tech[which])) });
-      lines.push({ axis: 'biz', which, d: Math.abs(p.y - yPx(L, model.lines.biz[which])) });
+      lines.push({ axis: 'tech', which, d: Math.abs(p.x - lineAt('tech', which)) });
+      lines.push({ axis: 'biz', which, d: Math.abs(p.y - lineAt('biz', which)) });
     }
     lines.sort((a, b) => a.d - b.d);
-    return lines[0].d <= 12 ? { kind: 'line', axis: lines[0].axis, which: lines[0].which } : null;
+    return lines[0].d <= 12 ? { kind: 'line', axis: lines[0].axis, which: lines[0].which, at: lineAt(lines[0].axis, lines[0].which) } : null;
   }
 
-  function apply(t, p, final) {
-    const along = (axis) => Math.round(axis === 'tech' ? xVal(L, p.x) : yVal(L, p.y));
+  function apply(d, p, final) {
+    const t = d.t;
+    // A grabbed line or card keeps its distance to the pointer, so it never jumps.
+    const along = Math.round(t.axis === 'tech' ? xVal(L, p.x - d.off) : yVal(L, p.y - d.off));
     if (t.kind === 'dot') handlers.onDot(Math.round(xVal(L, p.x)), Math.round(yVal(L, p.y)), final);
-    else if (t.kind === 'card') handlers.onCard(along(t.axis), final);
-    else if (t.kind === 'line') handlers.onLine(t.axis, t.which, along(t.axis), final);
-    else if (t.kind === 'move') handlers.onMoveCard(t.id, along(t.axis), final);
+    else if (t.kind === 'card') handlers.onCard(along, final);
+    else if (t.kind === 'line') handlers.onLine(t.axis, t.which, along, final);
+    else if (t.kind === 'move') handlers.onMoveCard(t.id, along, final);
   }
 
-  svg.addEventListener('pointerdown', (e) => {
-    if (!model?.mode || e.button > 0) return;
+  function finish(p) {
+    const d = drag;
+    drag = null;
+    if (d.moved) apply(d, p, true);
+  }
+
+  wrap.addEventListener('pointerdown', (e) => {
+    if (!model?.mode || e.button > 0 || drag) return;
     const p = local(e);
     const t = pickTarget(p);
     if (!t) return;
-    drag = t;
-    svg.setPointerCapture?.(e.pointerId);
+    const grab = t.kind === 'line' || t.kind === 'move';
+    // A dot or a new card goes where you tap. A line or a placed card moves only when dragged.
+    drag = { t, id: e.pointerId, off: grab ? (t.axis === 'tech' ? p.x : p.y) - t.at : 0, start: p, last: p, moved: !grab };
+    wrap.setPointerCapture?.(e.pointerId);
     e.preventDefault();
-    apply(t, p, false);
+    svg.focus({ preventScroll: true }); // so the arrow keys work after a tap
+    if (!grab) apply(drag, p, false);
   });
-  svg.addEventListener('pointermove', (e) => drag && apply(drag, local(e), false));
-  const end = (e) => {
-    if (!drag) return;
-    const t = drag;
-    drag = null;
-    apply(t, local(e), true);
-  };
-  svg.addEventListener('pointerup', end);
-  svg.addEventListener('pointercancel', end);
+  wrap.addEventListener('pointermove', (e) => {
+    if (!drag || e.pointerId !== drag.id) return;
+    if (e.pointerType === 'mouse' && e.buttons === 0) return finish(drag.last); // the release was missed
+    const p = local(e);
+    if (!drag.moved && near(p, drag.start) < 3) return;
+    drag.moved = true;
+    drag.last = p;
+    apply(drag, p, false);
+  });
+  wrap.addEventListener('pointerup', (e) => drag && e.pointerId === drag.id && finish(local(e)));
+  // A cancelled touch has no useful position: end where the pointer last was.
+  wrap.addEventListener('pointercancel', (e) => drag && e.pointerId === drag.id && finish(drag.last));
 
   // ---- keyboard: arrows move the dot or the picked card ----
+  // Only the direction is reported. The app works out the new place from its own
+  // state, so fast key presses add up even when the board has not been redrawn yet.
   svg.addEventListener('keydown', (e) => {
     const step = e.shiftKey ? 5 : 1;
     const d = { ArrowLeft: [-step, 0], ArrowRight: [step, 0], ArrowUp: [0, step], ArrowDown: [0, -step] }[e.key];
-    if (!d || !model?.mode) return;
-    const fit = (v) => Math.min(100, Math.max(0, v));
-    if (model.mode === 'dot') {
-      const me = model.dots.find((q) => q.mine) ?? { x: 50, y: 50 };
-      handlers.onDot(fit(me.x + d[0]), fit(me.y + d[1]), true);
-    } else if (model.mode === 'card' && model.cardAxis) {
-      const cur = model.cards.find((c) => c.selected)?.pos ?? 50;
-      handlers.onCard(fit(cur + (model.cardAxis === 'tech' ? d[0] : d[1])), true);
-    } else return;
+    if (!d || (model?.mode !== 'dot' && model?.mode !== 'card')) return;
+    handlers.onNudge(d[0], d[1]);
     e.preventDefault();
   });
 
@@ -249,7 +297,7 @@ function draw(m, L, T, hits) {
       out.push(s('circle', { cx: tx, cy: y1, r: c.selected ? 7 : 4.5, fill: cardFill(c), stroke: T.paper, 'stroke-width': 1.5 }));
       const label = labelLines(c, maxChars, 1)[0];
       out.push(text(label, { x: lx, y: y1 + 26, 'text-anchor': 'end', fill: ink, 'font-weight': c.pending ? 700 : 500, transform: `rotate(${L.angle} ${lx} ${y1 + 22})`, 'data-card': c.id }));
-      hits.cards.push({ id: c.id, axis: 'tech', points: [{ x: tx, y: y1 }, { x: lx, y: y1 + 24 }, { x: lx - 14, y: y1 + 40 }] });
+      hits.cards.push({ id: c.id, axis: 'tech', at: tx, points: [{ x: tx, y: y1 }, { x: lx, y: y1 + 24 }, { x: lx - 14, y: y1 + 40 }] });
     });
   }
 
@@ -287,7 +335,7 @@ function draw(m, L, T, hits) {
         s('text', { 'font-size': f, fill: ink, 'font-weight': c.pending ? 700 : 500, 'text-anchor': 'end', 'data-card': c.id },
           lines.map((line, k) => s('tspan', { x: x0 - 18, y: first + k * lh }, line))),
       );
-      hits.cards.push({ id: c.id, axis: 'biz', points: [{ x: x0, y: ty }, { x: x0 - 30, y: ly }, { x: x0 - 70, y: ly }] });
+      hits.cards.push({ id: c.id, axis: 'biz', at: ty, points: [{ x: x0, y: ty }, { x: x0 - 30, y: ly }, { x: x0 - 70, y: ly }] });
     });
   }
 

@@ -16,6 +16,12 @@ const person = async () => {
   return page;
 };
 
+// The game ignores a facilitator click right after a phase change (double-click guard), so wait it out.
+const next = async (page) => {
+  await page.waitForTimeout(500);
+  await page.click('#btn-next');
+};
+
 try {
   const host = await person();
   await host.goto(server.base);
@@ -35,7 +41,7 @@ try {
   await guest.waitForFunction(() => document.querySelectorAll('#sec-players li').length === 2, null, { timeout: 20000 });
   console.log('ok  the second browser joined and both see two players');
 
-  await host.click('#btn-next');
+  await next(host);
   await guest.waitForSelector('#btn-done', { timeout: 20000 });
   await tap(host, 20, 80);
   await tap(guest, 60, 40);
@@ -43,7 +49,7 @@ try {
   await guest.click('#btn-done');
   await host.waitForFunction(() => document.querySelector('#btn-next').textContent.includes('2 of 2'), null, { timeout: 20000 });
   assert.equal(await host.locator('#board [data-dot]').count(), 1, 'the other dot is not drawn before the reveal');
-  await host.click('#btn-next');
+  await next(host);
   await guest.waitForFunction(() => document.querySelectorAll('#board [data-dot]').length === 2, null, { timeout: 20000 });
   assert.equal(await guest.locator('#board [data-ideal]').getAttribute('data-ideal'), '40,60');
   console.log('ok  dots were hidden, then revealed on both sides with the same average');
@@ -56,7 +62,7 @@ try {
   assert.deepEqual(errors, []);
   console.log('\nLive check passed.');
 } catch (err) {
-  console.error('\nFAILED:', err.message, errors.join('\n'));
+  console.error('\nFAILED:', err.stack, errors.join('\n'));
   process.exitCode = 1;
 } finally {
   await browser.close();

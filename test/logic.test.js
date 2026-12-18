@@ -5,6 +5,7 @@ import * as S from '../js/state.js';
 import { spread, wrapText, boardLayout, xPx, yPx, xVal, yVal } from '../js/layout.js';
 import { BUILTIN_CARDS, DEFAULT_DECK } from '../js/cards.js';
 import { toMarkdown } from '../js/export.js';
+import { parseCode } from '../js/net.js';
 
 const cards = BUILTIN_CARDS.filter((c) => c.core);
 const axisOf = Object.fromEntries(BUILTIN_CARDS.map((c) => [c.id, c.axis]));
@@ -267,4 +268,84 @@ test('layout: value to pixel and back', () => {
     assert.equal(yVal(L, -50), 100);
     assert.ok(yPx(L, 100) < yPx(L, 0), 'detailed is up');
   }
+});
+
+// ---- regression tests from the code review ----
+
+test('an id that is also a built-in object key is refused everywhere', () => {
+  assert.equal(S.sanitizePlayer({ id: 'constructor', name: 'X' }, 'constructor'), null);
+  assert.equal(S.sanitizeHost({ hostId: 'constructor' }), null);
+  const h = S.sanitizeHost({ hostId: 'a', deck: ['constructor', 't-api'], deals: [{ constructor: ['t-api'], a: ['constructor', 't-api'] }], removed: ['constructor'], moved: { constructor: 5 } });
+  assert.deepEqual(h.deck, ['t-api']);
+  assert.deepEqual(Object.keys(h.deals[0]), ['a']);
+  assert.deepEqual(h.deals[0].a, ['t-api']);
+  assert.deepEqual(h.removed, []);
+  assert.deepEqual(h.moved, {});
+  assert.equal(S.sanitizePlayer({ id: 'a', name: 'x', cards: { constructor: 5 } }, 'a').cards.constructor, Object.prototype.constructor, 'no own key was added');
+  assert.equal(S.sanitizeCard({ id: ['c-abc'], axis: 'tech', name: 'x' }), null, 'a card id must be text');
+});
+
+test('a player is never dealt a card they already had, and old placements stay on the board', () => {
+  const small = cards.slice(0, 8);
+  const a = player('a');
+  const b = player('b');
+  let host = S.newHost('a', small.map((c) => c.id));
+  const had = { a: new Set(), b: new Set() };
+  for (let r = 1; r <= 4; r++) {
+    host = S.dealNewRound(host, [a, b], small, r);
+    for (const p of [a, b])
+      for (const c of S.handOf(host, p.id)) {
+        assert.ok(!had[p.id].has(c), `round ${r}: ${p.id} got ${c} again`);
+        had[p.id].add(c);
+        p.cards[c] = 10 * r;
+      }
+    if (r === 3) assert.equal(S.cardBoard(host, [a, b], small).length, 8, 'the first two rounds are still shown while round 3 is placed');
+  }
+  assert.equal(had.a.size, 8, 'in the end everyone has had every card once');
+  assert.deepEqual(S.handOf(host, 'a'), [], 'and then the hand is empty');
+  assert.deepEqual(S.cardsDone(host, [a, b]), ['a', 'b'], 'an empty hand counts as done');
+});
+
+test('rounds stop at the limit, and a strange round number never wipes the game', () => {
+  let host = S.newHost('a', DEFAULT_DECK);
+  for (let r = 0; r < S.MAX_ROUNDS + 3; r++) host = S.dealNewRound(host, [player('a')], cards, r);
+  assert.equal(host.round, S.MAX_ROUNDS);
+  assert.equal(S.sanitizeHost({ ...host, round: 99 }).round, S.MAX_ROUNDS);
+  assert.equal(S.sanitizeHost({ ...host, round: -3 }).round, 0);
+});
+
+test('two tabs with one identity agree on who is right', () => {
+  const base = S.newPlayer('a', 'ab');
+  const newer = { ...base, rev: 5 };
+  assert.equal(S.reconcile(base, newer), 'adopt');
+  assert.equal(S.reconcile(newer, base), 'resend');
+  assert.equal(S.reconcile(base, { ...base }), 'keep');
+  const x = { ...base, dot: { x: 1, y: 1 } };
+  const y = { ...base, dot: { x: 2, y: 2 } };
+  // Same rev, different content: each tab must reach the same verdict about the same winner.
+  assert.notEqual(S.reconcile(x, y), S.reconcile(y, x));
+  assert.ok(!['keep'].includes(S.reconcile(x, y)));
+});
+
+test('the Markdown lists only deck cards as "not talked about", and escapes names', () => {
+  const a = player('a', { cards: { 't-api': 50 } });
+  const host = { ...S.newHost('a', ['t-api', 't-code']), round: 1, deals: [{ a: ['t-api'] }], phase: 'result', custom: [{ id: 'c-1', axis: 'tech', name: '<details> *x*', hint: '', custom: true }] };
+  const sum = S.summary(host, [a], S.allCards(host, BUILTIN_CARDS));
+  assert.deepEqual(sum.unplaced.map((c) => c.id), ['t-code'], 'cards that were switched off are not listed');
+  const b = player('b', { cards: { 'c-1': 10 } });
+  const host2 = { ...host, deck: ['c-1'], deals: [{ b: ['c-1'] }] };
+  const md = toMarkdown(S.summary(host2, [b], S.allCards(host2, BUILTIN_CARDS)), ['<!--', 'A_B'], '2026-12-18');
+  assert.match(md, /Made by \\<!--, A\\_B on/);
+  assert.match(md, /- \\<details\\> \\\*x\\\*/);
+  assert.ok(!md.includes('<!--') || md.includes('\\<!--'));
+});
+
+test('room codes: the letter O or I typed for the first digit still works', () => {
+  assert.equal(parseCode('0abcde'), '0ABCDE');
+  assert.equal(parseCode('OABCDE'), '0ABCDE');
+  assert.equal(parseCode('IABCDE'), '1ABCDE');
+  assert.equal(parseCode(' l-abcde '), 'LABCDE');
+  assert.equal(parseCode('0ABCD'), null);
+  assert.equal(parseCode('7ABCDE'), null);
+  assert.equal(parseCode(null), null);
 });

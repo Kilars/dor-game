@@ -11,16 +11,19 @@ const ZONES = [
 ];
 const ZONE_WORD = { must: 'MUST', can: 'CAN', not: 'too detailed' };
 
+// Names come from players, so they must not be able to break the page they are pasted into.
+const esc = (str) => String(str).replace(/[\\`*_[\]<>#|]/g, '\\$&');
+
 /** The result as Markdown, ready to paste into a wiki. Pure function. */
 export function toMarkdown(sum, names, date) {
-  const out = ['# Definition of Ready: our range', '', `Made by ${names.join(', ')} on ${date} with the DoR game.`, ''];
+  const out = ['# Definition of Ready: our range', '', `Made by ${names.map(esc).join(', ')} on ${date} with the DoR game.`, ''];
   out.push('An issue is ready when it has everything under "Must". It may have things under "Can".', 'Things under "Leave out" are for the person doing the work to decide.', '');
   for (const [axis, title] of SIDES) {
     out.push(`## ${title}`, '');
     for (const [zone, label] of ZONES) {
       out.push(`### ${label}`);
       const list = sum[axis][zone];
-      out.push(...(list.length ? list.map((c) => `- ${c.name}`) : ['- (nothing)']), '');
+      out.push(...(list.length ? list.map((c) => `- ${esc(c.name)}`) : ['- (nothing)']), '');
     }
   }
   if (sum.ideal) {
@@ -28,7 +31,7 @@ export function toMarkdown(sum, names, date) {
     out.push(`Business detail ${Math.round(sum.ideal.y)} of 100 (${ZONE_WORD[sum.ideal.biz]} zone).`);
     out.push(`Technical detail ${Math.round(sum.ideal.x)} of 100 (${ZONE_WORD[sum.ideal.tech]} zone).`, '');
   }
-  if (sum.unplaced.length) out.push('## Not talked about', '', ...sum.unplaced.map((c) => `- ${c.name}`), '');
+  if (sum.unplaced.length) out.push('## Not talked about', '', ...sum.unplaced.map((c) => `- ${esc(c.name)}`), '');
   return out.join('\n');
 }
 

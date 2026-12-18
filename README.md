@@ -55,7 +55,7 @@ Plain HTML, CSS and JavaScript modules. No build step, no backend, no accounts.
 | `js/cards.js` | The deck. |
 | `js/export.js` | Markdown and PNG export. |
 
-**Sync.** GitHub Pages cannot run a server, so browsers talk through a free public MQTT message server (`broker.emqx.io`, with `broker.hivemq.com` as fallback). There are two kinds of message, and each has one writer: the facilitator's game state, and each player's own answers. Messages are "retained", so a reload or a late joiner gets the whole game back.
+**Sync.** GitHub Pages cannot run a server, so browsers talk through a free public MQTT message server (`broker.emqx.io`, with `broker.hivemq.com` as fallback). There are two kinds of message, and each has one writer: the facilitator's game state, and each player's own answers. A browser that comes online says hello, and the others answer with what they have, so a reload or a late joiner gets the whole game back. Your own answers are also kept in the browser's storage.
 
 **Hidden until reveal** is trust-based. Dots and card positions are sent right away and each browser simply does not draw them before the reveal. Someone who opens the developer tools can peek.
 
@@ -65,7 +65,7 @@ Plain HTML, CSS and JavaScript modules. No build step, no backend, no accounts.
 
 ```sh
 npm start          # serves the folder on http://localhost:8080
-npm test           # 20 logic tests, no browser needed
+npm test           # 26 logic tests, no browser needed
 npm install        # once, for the two browser tests below
 npm run e2e        # three players in one browser, through all steps
 npm run live       # two browsers through the real public server (needs internet)
